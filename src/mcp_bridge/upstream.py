@@ -160,6 +160,7 @@ class StdioClient(McpClient):
         self._stderr: asyncio.Task[Any] | None = None
         self._pending: dict[Any, asyncio.Future[Any]] = {}
         self._write_lock = asyncio.Lock()
+        self._background: set[asyncio.Task[Any]] = set()
         self._connected = False
         self._closing = False
 
@@ -260,7 +261,7 @@ class StdioClient(McpClient):
             # Server -> client request (sampling/roots/elicitation). The bridge
             # declares no client capabilities, so answering "method not found"
             # is both correct and necessary to keep the server from waiting.
-            asyncio.ensure_future(
+            task = asyncio.ensure_future(
                 self._write(
                     {
                         "jsonrpc": "2.0",
@@ -269,6 +270,8 @@ class StdioClient(McpClient):
                     }
                 )
             )
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
             return
         method = message.get("method")
         if method == "notifications/tools/list_changed":
@@ -414,6 +417,9 @@ class StdioClient(McpClient):
         for task in (self._reader, self._stderr):
             if task is not None and not task.done():
                 task.cancel()
+        for task in list(self._background):
+            task.cancel()
+        self._background.clear()
         self._reader = None
         self._stderr = None
         self._fail_pending("UNAVAILABLE", self._safe(f"{self.server.name}: upstream closed"))
@@ -467,6 +473,9 @@ class HttpClient(McpClient):
                 if env_name not in self._warned_vars:
                     self._warned_vars.add(env_name)
                     self._log("warning", "upstream credential env var is unset", variable=env_name)
+                continue
+            if "\r" in value or "\n" in value:
+                self._log("warning", "upstream credential contains CR/LF; refusing to send", variable=env_name)
                 continue
             headers[header] = value
         return headers
@@ -562,6 +571,10 @@ class HttpClient(McpClient):
         async with self._init_lock:
             if self._connected:
                 return {}
+            # A fresh POST session must not inherit a stale Mcp-Session-Id
+            # from a connection that died.
+            self._session_id = None
+            self._protocol_version = None
             self._resolve_secrets()
             try:
                 result = await self._request("initialize", _initialize_params(), timeout=self.server.connect_timeout_s)
@@ -584,7 +597,22 @@ class HttpClient(McpClient):
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id, "method": method}
         if params is not None:
             payload["params"] = dict(params)
-        status, headers, data = await self._post(payload, timeout)
+        try:
+            status, headers, data = await self._post(payload, timeout)
+        except asyncio.CancelledError:
+            # Best effort: the in-flight HTTP thread cannot be aborted, but the
+            # server can be told to stop working on this request and the local
+            # result is discarded with the cancelled task.
+            try:
+                await asyncio.shield(
+                    asyncio.wait_for(
+                        self._notify("notifications/cancelled", {"requestId": request_id, "reason": "cancelled"}),
+                        timeout=0.5,
+                    )
+                )
+            except Exception:
+                pass
+            raise
         message = self._decode(status, headers, data)
         if message is None:
             raise UpstreamFailure(

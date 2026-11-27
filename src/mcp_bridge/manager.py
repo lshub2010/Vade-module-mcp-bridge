@@ -308,7 +308,7 @@ class BridgeManager:
                 state.last_error = sanitize_message(self._safe(exc.message))
                 client = self._clients.pop(name, None)
                 if client is not None:
-                    await client.close()
+                    await self._quiet_close(client)
                 self._log(
                     "warning",
                     "upstream unavailable",
@@ -326,7 +326,7 @@ class BridgeManager:
                 state.last_error = sanitize_message(f"{type(exc).__name__}")
                 client = self._clients.pop(name, None)
                 if client is not None:
-                    await client.close()
+                    await self._quiet_close(client)
                 self._log("warning", "upstream unavailable", upstream=name, error=state.last_error)
                 continue
             state = self._states[name]
@@ -478,7 +478,12 @@ class BridgeManager:
             return
         self._running = True
         self._loop_task = asyncio.create_task(self._loop(), name="mcp-bridge-updates")
-        await self.refresh("startup")
+        try:
+            await self.refresh("startup")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # registration must survive a bad first refresh
+            self._log("error", "startup refresh failed", error=sanitize_message(f"{type(exc).__name__}"))
 
     async def stop(self) -> None:
         self._running = False

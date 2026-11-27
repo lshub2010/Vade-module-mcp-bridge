@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
+from pathlib import Path
 
 import pytest
 
@@ -47,6 +47,12 @@ class FakeTransport:
         if self.reject:
             raise ToolError("MANIFEST_INVALID", "core said no")
         return {"accepted": True, "cap_epoch": len(self.requests)}
+
+
+def test_committed_manifest_matches_the_generator():
+    committed = json.loads((Path(__file__).resolve().parents[1] / "manifest.json").read_text(encoding="utf-8"))
+    app, _manager = build_app(BridgeConfig(servers=()), InstancePlan("main", (), "split", "all"))
+    assert app.manifest() == committed
 
 
 def test_zero_tool_manifest_is_valid_for_this_dynamic_module():
@@ -188,6 +194,24 @@ async def test_high_risk_tool_call_reaches_the_upstream():
     assert envelope["ok"] is True
     assert envelope["result"]["text"] == "deleted everything"
     assert envelope["result"]["parts"] == []
+
+
+async def test_sixty_five_tools_are_rejected_and_old_table_survives():
+    config = BridgeConfig(servers=(ServerConfig(name="fake", transport="stdio", command=("x",)),))
+    app, manager = build_app(config, plan_for(config))
+    old = build_bindings(config.servers, {"fake": [tool("echo")]}).bindings
+    await apply_bindings(app, manager, old)  # local table, no transport needed
+    assert app.tool_names == ("s_fake_echo",)
+
+    too_many = build_bindings(
+        config.servers,
+        {"fake": [tool(f"t{index:03d}") for index in range(65)]},
+        max_tools=65,  # bypass the config cap to exercise the SDK/core guard
+    )
+    assert len(too_many.bindings) == 65
+    with pytest.raises(ValueError):
+        await apply_bindings(app, manager, too_many.bindings)
+    assert app.tool_names == ("s_fake_echo",)
 
 
 def test_standalone_high_risk_notice_is_explicit():
