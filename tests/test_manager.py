@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import pytest
 
@@ -298,6 +299,44 @@ async def test_split_instances_are_isolated():
         assert excinfo.value.code == "UNAVAILABLE"
         result = await gh_manager.invoke(gh_binding, {})
         assert result["text"] == "gh:pr"
+        assert gh_manager.status()["state"] == "ok"
+    finally:
+        await kb_manager.stop()
+        await gh_manager.stop()
+
+
+async def test_real_stdio_split_managers_are_isolated_after_kill():
+    from helpers import stdio_config
+
+    kb_cfg, gh_cfg = stdio_config("kb"), stdio_config("gh")
+    kb_manager = BridgeManager(
+        (kb_cfg,), apply=Applier(), poll_interval_s=5, retry_interval_s=5, logger=RecordingLogger()
+    )
+    gh_manager = BridgeManager(
+        (gh_cfg,), apply=Applier(), poll_interval_s=5, retry_interval_s=5, logger=RecordingLogger()
+    )
+    # No background loop: kill + assert must not race an automatic reconnect.
+    kb_manager._running = True
+    gh_manager._running = True
+    try:
+        await kb_manager.refresh("startup")
+        await gh_manager.refresh("startup")
+        kb_client: Any = kb_manager._clients["kb"]
+        proc = getattr(kb_client, "_proc", None)
+        assert proc is not None
+        proc.kill()
+        await asyncio.wait_for(proc.wait(), timeout=3)
+        for _ in range(50):
+            if not kb_client.connected:
+                break
+            await asyncio.sleep(0.02)
+        kb_binding = next(binding for binding in kb_manager.bindings if binding.tool == "echo")
+        gh_binding = next(binding for binding in gh_manager.bindings if binding.tool == "echo")
+        with pytest.raises(CallFailure) as excinfo:
+            await kb_manager.invoke(kb_binding, {"text": "kb"})
+        assert excinfo.value.code == "UNAVAILABLE"
+        result = await gh_manager.invoke(gh_binding, {"text": "gh"})
+        assert result["text"] == "echo: gh"
         assert gh_manager.status()["state"] == "ok"
     finally:
         await kb_manager.stop()

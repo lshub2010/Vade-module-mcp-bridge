@@ -34,7 +34,6 @@ from .manager import BridgeManager, CallFailure, ToolBinding
 __all__ = [
     "MODULE_ID",
     "MODULE_VERSION",
-    "BridgeApp",
     "build_app",
     "make_tool_spec",
     "apply_bindings",
