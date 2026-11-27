@@ -1,0 +1,39 @@
+# mcp-bridge example configuration.
+#
+# Copy to bridge.toml (or point BRIDGE_CONFIG at it). Credentials are NEVER
+# written here: `headers_env` / `env_from` contain the NAMES of environment
+# variables, and the values are read at request time.
+
+[bridge]
+# Default D39 topology: one upstream per bridge process, one instance id each.
+#   BRIDGE_UPSTREAM=fake python -m mcp_bridge --core wss://core:8443
+#   BRIDGE_UPSTREAM=kb   python -m mcp_bridge --core wss://core:8443
+# `BRIDGE_UPSTREAM=all` (or split_instances=false) puts every upstream in one
+# process; failures then degrade the whole instance.
+split_instances = true
+instance_prefix = "mcp-bridge"
+max_tools = 64
+max_timeout_ms = 600000
+poll_interval_s = 300
+retry_interval_s = 30
+
+[[servers]]
+name = "fake"
+transport = "stdio"
+command = ["python", "tests/fake_mcp_server.py", "--stdio"]
+timeout_ms = 30000
+connect_timeout_ms = 10000
+risk_default = "high"          # absent upstream risk is HIGH, always
+tool_risk = { echo = "low" }
+# env_from = { FAKE_TOKEN = "FAKE_MCP_TOKEN" }   # child env <- parent env name
+
+[[servers]]
+name = "kb"
+transport = "http"
+url = "https://kb.internal/mcp"
+timeout_ms = 30000
+connect_timeout_ms = 10000
+risk_default = "high"
+# Explicit mapping is the only reliable risk signal: MCP has no risk field.
+tool_risk = { recall = "low", remember = "medium", forget = "high", ingest = "high" }
+headers_env = { Authorization = "KB_MCP_AUTH" }

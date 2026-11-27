@@ -1,0 +1,17 @@
+{
+  "capabilities": {
+    "tools": []
+  },
+  "concurrency": "pooled",
+  "display_name": "MCP 桥接",
+  "instance_id": "main",
+  "limits": {
+    "max_concurrency": 8,
+    "max_payload": 65519
+  },
+  "module_id": "com.example.mcp-bridge",
+  "priority": 0,
+  "protocol": "vade/v1",
+  "role": "tool",
+  "version": "1.0.0"
+}

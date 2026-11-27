@@ -1,0 +1,23 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test deps
+        # vade-sdk is deliberately NOT installed: server/CLI tests skip
+        # themselves and pure/transport/manager tests stay runnable on a bare
+        # Python. The SDK is installed in the release/deploy image instead.
+        run: python -m pip install -U pip pytest pytest-asyncio
+      - name: Module tests (no SDK needed)
+        run: python -m pytest tests -q
