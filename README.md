@@ -17,7 +17,7 @@ mcp_bridge/
 │   ├── manager.py            发现、变更检测、全量发布、重试、健康度
 │   └── server.py             ModuleApp / ToolSpec / 启动接线
 ├── tests/fake_mcp_server.py  假上游（stdio + HTTP，同一张工具表）
-├── tests/                    97 个测试，不需要 core / 外网
+├── tests/                    98 个测试，不需要 core / 外网
 ├── Dockerfile
 └── .github/workflows/        CI（无 SDK 也能跑纯逻辑与传输测试）
 ```
@@ -176,7 +176,7 @@ mangle("fake", "delete-all") == "s_fake_delete_all"
 ## 五道门 / 验证
 
 ```bash
-python -m pytest tests -q          # 97 passed（本机 Python 3.14；3.12 CI 同）
+python -m pytest tests -q          # 98 passed（本机 Python 3.14；3.12 CI 同）
 PYTHONPATH=src python -m mcp_bridge --check        # exit 0（零工具是合法状态）
 BRIDGE_UPSTREAM=fake PYTHONPATH=src python -m mcp_bridge --standalone s_fake_echo --args '{"text":"hi"}'
 ```
@@ -232,7 +232,7 @@ HTTPS，明文在 bridge 进程内可见）；bridge → core 才进 Noise。接
 
 ```bash
 python -m pytest tests -q
-# 97 passed
+# 98 passed
 ```
 
 SDK 不在时，`tests/test_server.py` 与 `tests/test_cli.py` 自动 skip；纯逻辑、配置、
