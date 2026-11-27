@@ -1,0 +1,272 @@
+"""Vade adapter: ModuleApp + ToolSpec + one BridgeManager per process.
+
+Startup order matters. `main()` discovers upstream tools *before* `app.run()`
+so `module/register` already carries the real table; later changes go through
+`app.replace_tools()` (`module/capabilities.update`). If every upstream is down
+the module still registers, with zero tools, and the manager retries every
+`bridge.retry_interval_s`.
+
+The SDK's `ToolSpec.input_schema` is derived from the function signature and is
+not settable in 0.1, but an MCP upstream owns an arbitrary JSON Schema. We build
+the spec with a placeholder signature, then set `fn` and `input_schema` with
+`object.__setattr__`. That is the one deliberate escape hatch in this module:
+rebuilding the schema from Python annotations would silently drop enums,
+nested objects and descriptions, i.e. the model would get the wrong argument
+contract. Everything else (name, description, risk, timeout, idempotent) goes
+through the normal `ToolSpec` constructor and its validation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from typing import Any, Mapping, Sequence
+
+from .config import (
+    BridgeConfig,
+    ConfigError,
+    InstancePlan,
+    load_config,
+    resolve_instance,
+)
+from .manager import BridgeManager, CallFailure, ToolBinding
+
+__all__ = [
+    "MODULE_ID",
+    "MODULE_VERSION",
+    "BridgeApp",
+    "build_app",
+    "make_tool_spec",
+    "apply_bindings",
+    "high_risk_notice",
+    "main",
+]
+
+MODULE_ID = "com.example.mcp-bridge"
+MODULE_VERSION = "1.0.0"
+
+
+def _placeholder() -> None:
+    """Stand-in signature for `ToolSpec`; replaced by the proxy below."""
+    return None
+
+
+def _make_sdk_app_class() -> type:
+    from vade_sdk import ModuleApp
+
+    class BridgeApp(ModuleApp):
+        """Zero-tool registration is a valid state for this one module.
+
+        The SDK's generic `check()` flags an empty `capabilities.tools`, which
+        is the right default for a static module. mcp-bridge's table comes from
+        an external dependency (M5 §四: "启动时若无上游，可为零工具版本"), and
+        core's registry accepts zero tools, so `--check` must not fail a
+        correctly configured bridge that simply has no upstream reachable.
+        """
+
+        def check(self) -> list[str]:
+            problems = super().check()
+            return [p for p in problems if not p.startswith("capabilities.tools is empty")]
+
+    return BridgeApp
+
+
+def make_tool_spec(binding: ToolBinding, manager: BridgeManager) -> Any:
+    """One `ToolSpec` whose dispatch goes to `manager.invoke(binding, ...)`."""
+    from vade_sdk import ToolError, ToolSpec
+
+    async def invoke(**kwargs: Any) -> Any:
+        try:
+            return await manager.invoke(binding, kwargs)
+        except CallFailure as exc:
+            raise ToolError(exc.code, exc.message) from None
+
+    spec = ToolSpec(
+        name=binding.proxy_name,
+        fn=_placeholder,
+        description=binding.description,
+        risk=binding.risk,
+        timeout_ms=binding.timeout_ms,
+        idempotent=binding.idempotent,
+    )
+    # See the module docstring: the upstream schema is the contract.
+    object.__setattr__(spec, "fn", invoke)
+    object.__setattr__(spec, "input_schema", dict(binding.input_schema))
+    return spec
+
+
+async def apply_bindings(app: Any, manager: BridgeManager, bindings: Sequence[ToolBinding]) -> Mapping[str, Any]:
+    """Publish a full table through `replace_tools` (atomic on core's answer)."""
+    specs = [make_tool_spec(binding, manager) for binding in bindings]
+    return await app.replace_tools(specs)
+
+
+class _RegistrationHook:
+    """Wrap any SDK logger and fire a callback after `registered`.
+
+    `serve()` has no `on_ready` callback and the module CLI is frozen, so the
+    "registered" log line is the only in-loop signal available. The callback
+    creates the manager task; it runs after `serve()` sets `app._transport`, so
+    the first `replace_tools` reaches core instead of swapping only the local
+    table. Wrapping (rather than subclassing `vade_sdk.logging.JsonLogger`)
+    keeps the adapter on the SDK's four public names.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.on_registered: Any = None
+
+    @property
+    def instance_id(self) -> str:
+        return self._inner.instance_id
+
+    @instance_id.setter
+    def instance_id(self, value: str) -> None:
+        self._inner.instance_id = value
+
+    def emit(self, level: str, message: str, **fields: Any) -> None:
+        self._inner.emit(level, message, **fields)
+        if message == "registered" and self.on_registered is not None:
+            try:
+                self.on_registered()
+            except Exception:
+                pass
+
+    def debug(self, message: str, **fields: Any) -> None:
+        self.emit("debug", message, **fields)
+
+    def info(self, message: str, **fields: Any) -> None:
+        self.emit("info", message, **fields)
+
+    def warning(self, message: str, **fields: Any) -> None:
+        self.emit("warning", message, **fields)
+
+    def error(self, message: str, **fields: Any) -> None:
+        self.emit("error", message, **fields)
+
+
+def build_app(
+    config: BridgeConfig,
+    plan: InstancePlan,
+    *,
+    logger: Any = None,
+) -> tuple[Any, BridgeManager]:
+    """Build the app and manager for this instance (no upstream I/O yet)."""
+    sdk_app_class = _make_sdk_app_class()
+    app = sdk_app_class(
+        module_id=MODULE_ID,
+        version=MODULE_VERSION,
+        concurrency="pooled",
+        display_name="MCP 桥接",
+        priority=0,
+        capabilities=["tools"],
+        instance_id=plan.instance_id,
+        max_concurrency=8,
+        logger=logger,
+    )
+    hook = _RegistrationHook(app.log)
+    app.log = hook
+
+    manager: BridgeManager
+
+    async def _apply(bindings: Sequence[ToolBinding]) -> Mapping[str, Any]:
+        return await apply_bindings(app, manager, bindings)
+
+    manager = BridgeManager(
+        plan.servers,
+        apply=_apply,
+        max_tools=config.max_tools,
+        max_timeout_ms=config.max_timeout_ms,
+        poll_interval_s=config.poll_interval_s,
+        retry_interval_s=config.retry_interval_s,
+        logger=hook,
+    )
+
+    def _on_registered() -> None:
+        loop = asyncio.get_running_loop()
+        loop.create_task(manager.start())
+
+    hook.on_registered = _on_registered
+    return app, manager
+
+
+def _arg_value(argv: Sequence[str], flag: str) -> str | None:
+    value: str | None = None
+    for index, item in enumerate(argv):
+        if item == flag and index + 1 < len(argv):
+            value = argv[index + 1]
+        elif item.startswith(flag + "="):
+            value = item.split("=", 1)[1]
+    return value
+
+
+def high_risk_notice(app: Any, argv: Sequence[str]) -> str | None:
+    """Standalone has no approval gate; make a high-risk tool say so."""
+    name = _arg_value(argv, "--standalone")
+    if not name:
+        return None
+    spec = app.tool(name)
+    if spec is None or spec.risk != "high":
+        return None
+    return (
+        f"WARNING: tool {name} has risk=high; --standalone runs it without an approval gate. "
+        "Under core the same call requires approval."
+    )
+
+
+def _offline_app() -> tuple[Any, BridgeManager]:
+    config = BridgeConfig(servers=())
+    plan = InstancePlan(instance_id="main", servers=(), mode="split", selector="all")
+    return build_app(config, plan)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    offline = any(
+        item in ("--print-manifest", "--check", "--help", "-h", "--version")
+        or item.startswith("--help=")
+        for item in args
+    )
+
+    if offline:
+        try:
+            app, _ = _offline_app()
+        except Exception as exc:  # SDK missing / broken install
+            sys.stderr.write(f"cannot build module: {type(exc).__name__}: {exc}\n")
+            return 2
+        return app.run(args)
+
+    try:
+        config = load_config(required=True)
+        assert config is not None
+        plan = resolve_instance(config)
+        app, manager = build_app(config, plan)
+    except ConfigError as exc:
+        sys.stderr.write(f"config: {exc}\n")
+        return 2
+    except Exception as exc:
+        sys.stderr.write(f"cannot build module: {type(exc).__name__}: {exc}\n")
+        return 2
+
+    try:
+        asyncio.run(manager.preflight())
+    except Exception as exc:  # discovery must never prevent registration
+        app.log.warning("preflight discovery failed", code="UNAVAILABLE", error=type(exc).__name__)
+
+    for binding in manager.bindings:
+        try:
+            app.add_tool(make_tool_spec(binding, manager))
+        except Exception as exc:
+            app.log.error("cannot register discovered tool", code="MANIFEST_INVALID", error=str(exc))
+
+    notice = high_risk_notice(app, args)
+    if notice:
+        sys.stderr.write(notice + "\n")
+
+    app.log.info(
+        "bridge configured",
+        upstreams=",".join(plan.names) or "-",
+        instance_mode=plan.mode,
+        tools=len(app.tool_names),
+    )
+    return app.run(args)
