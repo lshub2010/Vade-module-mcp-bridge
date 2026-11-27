@@ -17,7 +17,7 @@ mcp_bridge/
 │   ├── manager.py            发现、变更检测、全量发布、重试、健康度
 │   └── server.py             ModuleApp / ToolSpec / 启动接线
 ├── tests/fake_mcp_server.py  假上游（stdio + HTTP，同一张工具表）
-├── tests/                    95 个测试，不需要 core / 外网
+├── tests/                    97 个测试，不需要 core / 外网
 ├── Dockerfile
 └── .github/workflows/        CI（无 SDK 也能跑纯逻辑与传输测试）
 ```
@@ -27,8 +27,9 @@ mcp_bridge/
 ```bash
 pip install -e ../Vade/sdk/python        # 本工作区；部署时用 vade-sdk==0.1.*
 pip install -e .
-cp config.example.toml bridge.toml       # 按需改上游
+cp config.example.toml bridge.toml       # 按需改上游；示例有 fake 与 kb 两个
 export BRIDGE_CONFIG=$PWD/bridge.toml
+export BRIDGE_UPSTREAM=fake              # 拆实例：这个进程只服务 fake
 ```
 
 ```bash
@@ -105,7 +106,7 @@ mangle("fake", "delete-all") == "s_fake_delete_all"
 `tools/call` 原名转发；超时取 `min(binding.timeout_ms, server.timeout_ms)`。结果：
 
 ```json
-{"text": "first\nsecond", "parts": [{"type": "image", "mime": "image/png", "size": 300016}],
+{"text": "first\nsecond", "parts": [{"type": "image", "mime": "image/png", "size": 300008}],
  "is_error": false, "truncated": false}
 ```
 
@@ -175,17 +176,17 @@ mangle("fake", "delete-all") == "s_fake_delete_all"
 ## 五道门 / 验证
 
 ```bash
-python -m pytest tests -q          # 95 passed（本机 Python 3.14；3.12 CI 同）
+python -m pytest tests -q          # 97 passed（本机 Python 3.14；3.12 CI 同）
 PYTHONPATH=src python -m mcp_bridge --check        # exit 0（零工具是合法状态）
-PYTHONPATH=src python -m mcp_bridge --standalone s_fake_echo --args '{"text":"hi"}'
+BRIDGE_UPSTREAM=fake PYTHONPATH=src python -m mcp_bridge --standalone s_fake_echo --args '{"text":"hi"}'
 ```
 
 - **独立运行**：上面的 standalone 命令（测试 `tests/test_cli.py` 用子进程跑同一命令）。
 - **独立测试**：`tests/` 不启 core、不访问外网；stdio 用真子进程，HTTP 用 127.0.0.1。
-- **独立部署**：`Dockerfile`（PostgreSQL 无关，无本地 SDK 源码依赖）；本环境没有
+- **独立部署**：`Dockerfile`（不依赖本地 SDK 源码；SDK 从部署索引安装）；本环境没有
   vade-sdk 的公网索引，未实际 `docker build`。
 - **独立失败**：`tests/test_manager.py::test_split_instances_are_isolated`——kb 掉线时
-  gh 调用不受影响；`kill -9` 一个实例不触碰另一个进程的工具表。
+  gh 调用不受影响；测试里一个上游掉线/重连不改变另一个上游的工具表。
 - **独立观测**：每行 JSON 带 `module_id` / `instance_id`；调用行带 `tool` /
   `upstream` / `duration_ms`；能力更新行带 `cap_epoch` / `tools`。
 
@@ -218,6 +219,8 @@ grep -R -F "$TOKEN" . /tmp/bridge_grep/stdout.txt /tmp/bridge_grep/stderr.txt \
   的注册都会被一帧 manifest 上限拖死）。
 - Docker 镜像假设 `vade-sdk==0.1.*` 可从部署用索引安装；本仓库不带 SDK 源码。
 - `module.status` 事件 SDK 0.1 没有出口；健康度通过 `BridgeManager.status()` 与日志体现。
+- SDK 通用 `check()` 把「零工具」当错误；本模块在 `BridgeApp.check()` 中只放行这一条
+  （core registry 接受零工具，M5 §四明确允许零工具启动），其余校验照旧。
 
 ## 安全边界（必须说清）
 
@@ -229,7 +232,7 @@ HTTPS，明文在 bridge 进程内可见）；bridge → core 才进 Noise。接
 
 ```bash
 python -m pytest tests -q
-# 95 passed
+# 97 passed
 ```
 
 SDK 不在时，`tests/test_server.py` 与 `tests/test_cli.py` 自动 skip；纯逻辑、配置、
