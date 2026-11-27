@@ -1,0 +1,651 @@
+"""Discovery, change detection and capability publication.
+
+One `BridgeManager` serves exactly one `ModuleApp` (one process). It owns the
+upstream clients for the upstreams selected for this instance, turns their
+`tools/list` into `ToolBinding`s, and asks the server layer to atomically
+publish the full table. It is SDK-free so the update/rejection/retry rules can
+be tested without a core and without a Vade transport.
+
+Invariants (M5 §八):
+  * always submit the FULL table, never a delta;
+  * a rejected `capabilities.update` keeps the old table and is retried;
+  * all upstreams offline => never publish an empty table;
+  * the same table is not re-submitted every poll (no cap_epoch churn).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
+
+from .config import ServerConfig
+from .tools import (
+    MAX_RESULT_BYTES,
+    MAX_TOOL_NAME,
+    NamePlan,
+    clean_description,
+    convert_call_result,
+    plan_names,
+    redact,
+    resolve_idempotent,
+    resolve_risk,
+    sanitize_input_schema,
+    sanitize_message,
+)
+from .upstream import McpClient, UpstreamFailure, make_client
+
+__all__ = [
+    "ToolBinding",
+    "BuildOutcome",
+    "CallFailure",
+    "BridgeManager",
+    "build_bindings",
+]
+
+
+class CallFailure(Exception):
+    """A tool call failure already mapped to a C-04 code (no SDK dependency)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = sanitize_message(message)
+        super().__init__(f"{code}: {self.message}")
+
+
+@dataclass(frozen=True)
+class ToolBinding:
+    proxy_name: str
+    server: str
+    tool: str
+    description: str
+    risk: str
+    idempotent: bool
+    timeout_ms: int
+    input_schema: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class BuildOutcome:
+    bindings: tuple[ToolBinding, ...]
+    skipped: tuple[Any, ...]  # tools.SkippedTool, kept loosely typed
+    truncated: tuple[tuple[str, str], ...]
+    warnings: tuple[str, ...]
+
+
+def _timeout_for(server: ServerConfig, max_timeout_ms: int) -> int:
+    value = min(int(server.timeout_ms), int(max_timeout_ms))
+    return max(100, min(600_000, value))
+
+
+def build_bindings(
+    servers: Sequence[ServerConfig],
+    tools_by_server: Mapping[str, Iterable[Mapping[str, Any]]],
+    *,
+    max_tools: int = 64,
+    max_timeout_ms: int = 600_000,
+) -> BuildOutcome:
+    """Turn raw `tools/list` payloads into the Vade tool table.
+
+    Deterministic order (upstream name, then tool name) is what makes the
+    64-tool truncation auditable: the same config always drops the same tail.
+    """
+    by_name: dict[str, ServerConfig] = {server.name: server for server in servers}
+    ordered_servers = sorted(by_name, key=lambda name: name)
+
+    # Last duplicate wins is wrong (it hides a server bug); first wins and the
+    # duplicate is skipped, matching "first tool with that name is the tool".
+    tools: dict[str, dict[str, Mapping[str, Any]]] = {}
+    duplicates: list[tuple[str, str]] = []
+    for server_name in ordered_servers:
+        collected: dict[str, Mapping[str, Any]] = {}
+        for raw in tools_by_server.get(server_name, ()) or ():
+            if not isinstance(raw, Mapping):
+                continue
+            name = raw.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            if name in collected:
+                duplicates.append((server_name, name))
+                continue
+            collected[name] = raw
+        tools[server_name] = collected
+
+    pairs = [(server, tool) for server in ordered_servers for tool in tools[server]]
+    name_plan: NamePlan = plan_names(pairs, limit=max_tools)
+
+    bindings: list[ToolBinding] = []
+    warnings: list[str] = []
+    for server_name, tool_name, proxy_name in name_plan.assigned:
+        server = by_name[server_name]
+        raw = tools[server_name][tool_name]
+        annotations = raw.get("annotations")
+        annotations = annotations if isinstance(annotations, Mapping) else None
+        explicit = server.tool_risk.get(tool_name)
+        risk = resolve_risk(explicit, annotations, server.risk_default)
+        schema, schema_warnings = sanitize_input_schema(raw.get("inputSchema"))
+        for warning in schema_warnings:
+            warnings.append(f"{server_name}/{tool_name}: {warning}")
+        bindings.append(
+            ToolBinding(
+                proxy_name=proxy_name,
+                server=server_name,
+                tool=tool_name,
+                description=clean_description(raw.get("description"), server_name, tool_name),
+                risk=risk,
+                idempotent=resolve_idempotent(annotations),
+                timeout_ms=_timeout_for(server, max_timeout_ms),
+                input_schema=schema,
+            )
+        )
+    for server_name, tool_name in duplicates:
+        warnings.append(f"{server_name}/{tool_name}: duplicate tool name in tools/list; kept the first")
+    for skipped in name_plan.skipped:
+        warnings.append(f"{skipped.server}/{skipped.tool}: skipped ({skipped.reason})")
+    if name_plan.truncated:
+        warnings.append(
+            f"{len(name_plan.truncated)} tool(s) dropped by the {max_tools}-tool per-instance limit "
+            f"(sorted by upstream name): "
+            + ", ".join(f"{server}/{tool}" for server, tool in name_plan.truncated[:8])
+            + (" …" if len(name_plan.truncated) > 8 else "")
+        )
+    return BuildOutcome(tuple(bindings), tuple(name_plan.skipped), tuple(name_plan.truncated), tuple(warnings))
+
+
+def _signature(bindings: Sequence[ToolBinding]) -> tuple[Any, ...]:
+    return tuple(
+        (
+            binding.proxy_name,
+            binding.server,
+            binding.tool,
+            binding.risk,
+            binding.idempotent,
+            binding.timeout_ms,
+            binding.description,
+            json.dumps(binding.input_schema, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        )
+        for binding in bindings
+    )
+
+
+@dataclass
+class _ServerState:
+    name: str
+    connected: bool = False
+    tools: int = 0
+    last_error: str | None = None
+    last_seen: float | None = None
+
+
+class BridgeManager:
+    def __init__(
+        self,
+        servers: Sequence[ServerConfig],
+        *,
+        apply: Callable[[Sequence[ToolBinding]], Awaitable[Mapping[str, Any] | None]] | None = None,
+        client_factory: Callable[[ServerConfig, Any], McpClient] = make_client,
+        max_tools: int = 64,
+        max_timeout_ms: int = 600_000,
+        poll_interval_s: float = 300.0,
+        retry_interval_s: float = 30.0,
+        logger: Any = None,
+    ) -> None:
+        self._servers = tuple(servers)
+        self._by_server = {server.name: server for server in self._servers}
+        self._apply = apply
+        self._client_factory = client_factory
+        self._max_tools = max_tools
+        self._max_timeout_ms = max_timeout_ms
+        self._poll_interval = max(0.01, float(poll_interval_s))
+        self._retry_interval = max(0.01, float(retry_interval_s))
+        self.log = logger
+
+        self._clients: dict[str, McpClient] = {}
+        self._tool_cache: dict[str, list[dict[str, Any]]] = {}
+        self._states: dict[str, _ServerState] = {
+            server.name: _ServerState(server.name) for server in self._servers
+        }
+        self._bindings: tuple[ToolBinding, ...] = ()
+        self._by_proxy: dict[str, ToolBinding] = {}
+        self._signature: tuple[Any, ...] | None = None
+        self._pending_retry = False
+        self._cap_epoch: int | None = None
+        self._last_reason = "startup"
+        self._running = False
+        self._loop_task: asyncio.Task[Any] | None = None
+        self._refresh_lock = asyncio.Lock()
+        self._wake = asyncio.Event()
+        self._logged_warnings: set[str] = set()
+
+    # ------------------------------------------------------------- properties
+    @property
+    def servers(self) -> tuple[ServerConfig, ...]:
+        return self._servers
+
+    @property
+    def bindings(self) -> tuple[ToolBinding, ...]:
+        return self._bindings
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    @property
+    def cap_epoch(self) -> int | None:
+        return self._cap_epoch
+
+    def binding(self, proxy_name: str) -> ToolBinding | None:
+        return self._by_proxy.get(proxy_name)
+
+    # ------------------------------------------------------------------ utils
+    def _secrets(self) -> tuple[str, ...]:
+        values: list[str] = []
+        for server in self._servers:
+            for env_name in list(server.headers_env.values()) + list(server.env_from.values()):
+                value = os.environ.get(env_name)
+                if value:
+                    values.append(value)
+        return tuple(sorted(set(values), key=len, reverse=True))
+
+    def _safe(self, text: Any) -> str:
+        return redact(text, self._secrets())
+
+    def _log(self, level: str, message: str, **fields: Any) -> None:
+        if self.log is None:
+            return
+        cleaned = {key: (self._safe(value) if isinstance(value, str) else value) for key, value in fields.items()}
+        try:
+            getattr(self.log, level, self.log.info)(message, **cleaned)
+        except Exception:  # a broken logger must not stop capability updates
+            pass
+
+    def _warn_once(self, message: str, **fields: Any) -> None:
+        if message in self._logged_warnings:
+            return
+        self._logged_warnings.add(message)
+        self._log("warning", message, **fields)
+
+    # -------------------------------------------------------------- discovery
+    async def _discover_one(self, server: ServerConfig) -> list[dict[str, Any]]:
+        client = self._clients.get(server.name)
+        if client is None or not client.connected:
+            if client is not None:
+                await client.close()
+            client = self._client_factory(server, self.log)
+            client.on_tools_changed = self._wake.set
+            client.on_disconnect = self._wake.set
+            self._clients[server.name] = client
+            try:
+                await asyncio.wait_for(client.connect(), timeout=server.connect_timeout_s)
+            except asyncio.TimeoutError:
+                raise UpstreamFailure(
+                    "TIMEOUT", self._safe(f"{server.name}: initialize timed out after {server.connect_timeout_s:.1f}s")
+                ) from None
+        try:
+            tools = await asyncio.wait_for(client.list_tools(), timeout=server.call_timeout_s)
+        except asyncio.TimeoutError:
+            raise UpstreamFailure(
+                "TIMEOUT", self._safe(f"{server.name}: tools/list timed out after {server.call_timeout_s:.1f}s")
+            ) from None
+        if not isinstance(tools, list):
+            raise UpstreamFailure("PROTOCOL_MISMATCH", self._safe(f"{server.name}: tools/list returned no array"))
+        return [tool for tool in tools if isinstance(tool, Mapping)]
+
+    async def _discover_all(self) -> dict[str, list[dict[str, Any]]]:
+        names = [server.name for server in self._servers]
+        tasks = {name: asyncio.create_task(self._discover_one(self._by_server[name])) for name in names}
+        results: dict[str, list[dict[str, Any]]] = {}
+        for name, task in tasks.items():
+            try:
+                tools = await task
+            except UpstreamFailure as exc:
+                state = self._states[name]
+                state.connected = False
+                state.tools = 0
+                state.last_error = sanitize_message(self._safe(exc.message))
+                client = self._clients.pop(name, None)
+                if client is not None:
+                    await client.close()
+                self._log(
+                    "warning",
+                    "upstream unavailable",
+                    upstream=name,
+                    code=exc.code,
+                    error=state.last_error,
+                )
+                continue
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # defensive: one bad client must not stop the others
+                state = self._states[name]
+                state.connected = False
+                state.tools = 0
+                state.last_error = sanitize_message(f"{type(exc).__name__}")
+                client = self._clients.pop(name, None)
+                if client is not None:
+                    await client.close()
+                self._log("warning", "upstream unavailable", upstream=name, error=state.last_error)
+                continue
+            state = self._states[name]
+            state.connected = True
+            state.tools = len(tools)
+            state.last_error = None
+            state.last_seen = time.time()
+            self._tool_cache[name] = tools
+            results[name] = tools
+        return results
+
+    # --------------------------------------------------------------- publish
+    async def preflight(self) -> BuildOutcome:
+        """Discover once and hold the table locally, before registration.
+
+        Used by `main()` so the very first `module/register` already carries
+        the upstream tools instead of registering empty and immediately
+        updating. Clients are closed afterwards; the serving loop reconnects.
+        """
+        tools_by_server = await self._discover_all()
+        outcome = build_bindings(
+            self._servers,
+            tools_by_server,
+            max_tools=self._max_tools,
+            max_timeout_ms=self._max_timeout_ms,
+        )
+        self._remember(outcome)
+        await self._close_clients()
+        self._log(
+            "info",
+            "preflight discovery complete",
+            tools=len(outcome.bindings),
+            upstreams=len(tools_by_server),
+        )
+        for warning in outcome.warnings:
+            self._warn_once(warning)
+        return outcome
+
+    async def refresh(self, reason: str = "poll") -> bool:
+        """Discover all upstreams and publish the full table if it changed.
+
+        Returns True only when `apply` accepted a new table.
+        """
+        async with self._refresh_lock:
+            self._last_reason = reason
+            tools_by_server = await self._discover_all()
+            connected = [name for name, state in self._states.items() if state.connected]
+            # A temporarily offline upstream must not make its tools vanish
+            # from the model's table: reuse the last successful tools/list for
+            # this upstream. Calls to them answer UNAVAILABLE until it is back.
+            effective = dict(tools_by_server)
+            for server in self._servers:
+                if server.name not in effective and server.name in self._tool_cache:
+                    effective[server.name] = self._tool_cache[server.name]
+                    self._log(
+                        "debug",
+                        "using cached tools for offline upstream",
+                        upstream=server.name,
+                        tools=len(self._tool_cache[server.name]),
+                    )
+            outcome = build_bindings(
+                self._servers,
+                effective,
+                max_tools=self._max_tools,
+                max_timeout_ms=self._max_timeout_ms,
+            )
+            for warning in outcome.warnings:
+                self._warn_once(warning)
+
+            if not connected:
+                if self._bindings:
+                    self._log(
+                        "warning",
+                        "all upstreams offline; keeping the old tool table",
+                        tools=len(self._bindings),
+                        reason=reason,
+                    )
+                return False
+            if not outcome.bindings and self._bindings:
+                # A reachable-but-empty upstream is more likely a broken
+                # upstream than an intentional "remove every tool"; never make
+                # the model lose all tools on a transient empty list.
+                self._log(
+                    "warning",
+                    "upstreams returned no tools; refusing to publish an empty table",
+                    tools=len(self._bindings),
+                    reason=reason,
+                )
+                return False
+
+            signature = _signature(outcome.bindings)
+            if signature == self._signature and not self._pending_retry:
+                return False
+            if self._apply is None:
+                self._remember(outcome)
+                return True
+            try:
+                result = await self._apply(outcome.bindings)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._pending_retry = True
+                code = getattr(exc, "code", "MANIFEST_INVALID")
+                self._log(
+                    "error",
+                    "capabilities.update rejected; keeping the old tool table",
+                    code=code,
+                    error=sanitize_message(self._safe(str(exc))),
+                    reason=reason,
+                )
+                return False
+            if isinstance(result, Mapping) and result.get("accepted") is False:
+                self._pending_retry = True
+                self._log(
+                    "error",
+                    "capabilities.update rejected; keeping the old tool table",
+                    code="MANIFEST_INVALID",
+                    reason=reason,
+                )
+                return False
+
+            old_names = {binding.proxy_name for binding in self._bindings}
+            new_names = {binding.proxy_name for binding in outcome.bindings}
+            added = sorted(new_names - old_names)
+            removed = sorted(old_names - new_names)
+            self._remember(outcome)
+            self._pending_retry = False
+            if isinstance(result, Mapping) and isinstance(result.get("cap_epoch"), int):
+                self._cap_epoch = result["cap_epoch"]
+            self._log(
+                "info",
+                "capabilities updated",
+                reason=reason,
+                cap_epoch=self._cap_epoch,
+                tools=len(self._bindings),
+                added=len(added),
+                removed=len(removed),
+            )
+            return True
+
+    def _remember(self, outcome: BuildOutcome) -> None:
+        self._bindings = outcome.bindings
+        self._by_proxy = {binding.proxy_name: binding for binding in outcome.bindings}
+        self._signature = _signature(outcome.bindings)
+
+    # ---------------------------------------------------------------- lifecycle
+    async def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._loop_task = asyncio.create_task(self._loop(), name="mcp-bridge-updates")
+        await self.refresh("startup")
+
+    async def stop(self) -> None:
+        self._running = False
+        self._wake.set()
+        task = self._loop_task
+        self._loop_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        await self._close_clients()
+
+    async def _close_clients(self) -> None:
+        clients = list(self._clients.values())
+        self._clients.clear()
+        for client in clients:
+            try:
+                await client.close()
+            except Exception:
+                pass
+        for state in self._states.values():
+            state.connected = False
+
+    def _needs_retry(self) -> bool:
+        if self._pending_retry:
+            return True
+        return any(not state.connected for state in self._states.values())
+
+    async def _loop(self) -> None:
+        while self._running:
+            delay = self._retry_interval if self._needs_retry() else self._poll_interval
+            woken = False
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=delay)
+                woken = True
+            except asyncio.TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                break
+            self._wake.clear()
+            if not self._running:
+                break
+            try:
+                await self.refresh("list_changed" if woken else "poll")
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:  # the loop must survive a bad refresh
+                self._log("error", "refresh failed", error=sanitize_message(f"{type(exc).__name__}"))
+
+    # ------------------------------------------------------------------- calls
+    def _server_for(self, binding: ToolBinding) -> ServerConfig:
+        server = self._by_server.get(binding.server)
+        if server is None:
+            raise CallFailure("NOT_FOUND", f"upstream {binding.server!r} is not configured in this instance")
+        return server
+
+    async def invoke(self, binding: ToolBinding, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        server = self._server_for(binding)
+        timeout_s = min(binding.timeout_ms, server.timeout_ms) / 1000.0
+        started = time.monotonic()
+        client = self._clients.get(binding.server) if self._running else None
+        ephemeral = False
+        if client is None or not client.connected:
+            if self._running:
+                self._log(
+                    "warning",
+                    "tool call rejected: upstream is not connected",
+                    upstream=binding.server,
+                    tool=binding.tool,
+                    code="UNAVAILABLE",
+                )
+                raise CallFailure("UNAVAILABLE", f"upstream {binding.server!r} is not connected")
+            client = self._client_factory(server, self.log)
+            ephemeral = True
+            try:
+                await asyncio.wait_for(client.connect(), timeout=server.connect_timeout_s)
+            except asyncio.TimeoutError:
+                await self._quiet_close(client)
+                raise CallFailure("TIMEOUT", f"upstream {binding.server!r} initialize timed out") from None
+            except UpstreamFailure as exc:
+                await self._quiet_close(client)
+                raise CallFailure(exc.code, self._safe(exc.message)) from None
+            except Exception as exc:
+                await self._quiet_close(client)
+                raise CallFailure("UNAVAILABLE", f"upstream {binding.server!r} is unavailable: {type(exc).__name__}") from None
+        try:
+            raw = await asyncio.wait_for(
+                client.call_tool(binding.tool, dict(arguments), timeout=timeout_s),
+                timeout=timeout_s + 0.5,
+            )
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            self._log(
+                "warning",
+                "upstream call timed out",
+                upstream=binding.server,
+                tool=binding.tool,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                code="TIMEOUT",
+            )
+            raise CallFailure("TIMEOUT", f"upstream {binding.server!r} call timed out") from None
+        except UpstreamFailure as exc:
+            self._log(
+                "warning",
+                "upstream call failed",
+                upstream=binding.server,
+                tool=binding.tool,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                code=exc.code,
+            )
+            raise CallFailure(exc.code, self._safe(exc.message)) from None
+        except Exception as exc:
+            self._log(
+                "error",
+                "upstream call failed",
+                upstream=binding.server,
+                tool=binding.tool,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                code="INTERNAL",
+            )
+            raise CallFailure("INTERNAL", f"upstream {binding.server!r} failed: {type(exc).__name__}") from None
+        finally:
+            if ephemeral:
+                await self._quiet_close(client)
+        result = convert_call_result(raw, MAX_RESULT_BYTES)
+        self._log(
+            "info",
+            "upstream call ok",
+            upstream=binding.server,
+            tool=binding.tool,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            truncated=bool(result.get("truncated")),
+        )
+        return result
+
+    async def _quiet_close(self, client: McpClient) -> None:
+        try:
+            await client.close()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ status
+    def status(self) -> dict[str, Any]:
+        connected = [name for name, state in self._states.items() if state.connected]
+        critical_down = [
+            name for name, state in self._states.items() if self._by_server[name].critical and not state.connected
+        ]
+        if not connected:
+            state = "degraded" if self._bindings else "offline"
+        elif critical_down:
+            state = "degraded"
+        else:
+            state = "ok"
+        return {
+            "state": state,
+            "tools": len(self._bindings),
+            "cap_epoch": self._cap_epoch,
+            "pending_retry": self._pending_retry,
+            "upstreams": {
+                name: {
+                    "connected": item.connected,
+                    "tools": item.tools,
+                    "error": item.last_error,
+                }
+                for name, item in self._states.items()
+            },
+        }
