@@ -7,7 +7,7 @@ name = "mcp-bridge-module"
 version = "1.0.0"
 description = "Vade module: bridge upstream MCP servers (stdio/HTTP) into Vade tools"
 requires-python = ">=3.11"
-dependencies = ["vade-sdk==0.1.*"]
+dependencies = ["vade-sdk==0.2.*"]
 
 [project.optional-dependencies]
 core = ["vade-sdk[core]==0.1.*"]
