@@ -16,6 +16,8 @@ max_tools = 64
 max_timeout_ms = 600000
 poll_interval_s = 300
 retry_interval_s = 30
+# Optional read-only C-19 health summary; no active probe or routing effect.
+# health_page = true
 
 [[servers]]
 name = "fake"

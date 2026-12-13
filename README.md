@@ -15,6 +15,7 @@ mcp_bridge/
 │   ├── config.py             TOML、实例选择、凭据名（不含凭据值）
 │   ├── upstream.py           stdio / HTTP 的 MCP JSON-RPC 客户端
 │   ├── manager.py            发现、变更检测、全量发布、重试、健康度
+│   ├── diagnostics.py        可选 C-19 只读上游健康摘要
 │   └── server.py             ModuleApp / ToolSpec / 启动接线
 ├── tests/fake_mcp_server.py  假上游（stdio + HTTP，同一张工具表）
 ├── tests/                    98 个测试，不需要 core / 外网
@@ -25,8 +26,10 @@ mcp_bridge/
 ## 快速开始
 
 ```bash
-pip install -e ../Vade/sdk/python        # 本工作区；部署时用 vade-sdk==0.1.*
-pip install -e .
+# 在模块仓库根目录执行，先将同一版 Vade 的 0.2.x SDK wheel 放到 ../wheels。
+# 此目录只放一个对应版本的 SDK wheel。连接 Core 另需 C-01 的 vade_protocol
+# Python 绑定和本机原生库；只用独立模式可省略 [core]。
+python -m pip install ../wheels/vade_sdk-0.2.*.whl -e '.[core]'
 cp config.example.toml bridge.toml       # 按需改上游；示例有 fake 与 kb 两个
 export BRIDGE_CONFIG=$PWD/bridge.toml
 export BRIDGE_UPSTREAM=fake              # 拆实例：这个进程只服务 fake
@@ -87,6 +90,19 @@ command = ["uvx", "some-mcp-server", "--stdio"]
 - 上游连不上：模块仍注册（零工具），后台每 `retry_interval_s` 重试。
 - 上游名转实例 id 后重名（`my_kb` 与 `my-kb` 都得到 `mcp-bridge-my-kb`）→ 启动报错，
   不静默改名。
+
+## 上游健康（可选只读页）
+
+在本模块的 `[bridge]` 中设置 `health_page = true` 后重启，默认关闭。启用后，
+有权查看该实例页面的客户端可读取 **上游健康（自报）**。页面只展示上次观测的
+健康等级（正常 / 降级 / 离线 / 待确认）与已连接数、总数。不传上游名称、地址、
+错误原文、工具信息或凭据。页面无动作，不发起探测，也不改变 Core 的路由或拓扑。
+
+状态来自已有 `BridgeManager.status()`，不是实时订阅。打开页面或重试时，
+`ui/state.get` 可能命中 Core 缓存（默认 5 秒）；HTTP 变化还受自身轮询和重试周期限制。
+相同摘要复用修订号。若模块重启同时系统时钟回拨，Core 可能继续保留较新修订的旧摘要，
+不能据此判断工具一定可用。能力表逼近帧上限时优先保留工具、略去诊断页。
+不带运行配置的 `--check` / `--print-manifest` 仍使用零工具、无页面的离线清单。
 
 ## 工具命名 / 风险 / 上限
 
@@ -159,8 +175,15 @@ mangle("fake", "delete-all") == "s_fake_delete_all"
 
 ## 健康度与审计（D39）
 
-- 拆实例：单进程只服务一个上游。连不上 → 有旧表 `degraded`，从未连上 `offline`。
-- 聚合模式：只有 `critical=true` 的上游挂才 `degraded`。
+`python -m mcp_bridge --health --health-port 0` 是独立的回环探活模式。
+仅报告离线模块清单状态，不加载桥接配置、不启动上游，也不表示真实上游可用。
+
+- 拆实例：按当前上游的连接证据判断，和保留的工具表分开。未探测、预检后主动关闭、
+  正常停止为 `unknown`；明确断线或连接不可达为 `offline`，即使仍有旧表。
+  孤立的探测超时或活连接上的查询失败为 `degraded`，不冒充断线；
+  已确认离线则等待重新连接且探测成功后才回到 `ok`。
+- 聚合模式：仍有在线上游时按关键上游判定；全断时沿用原聚合规则。可在
+  `upstreams[name].health` 和 `reason` 中分别核对每个上游。
 - `bridge.status()` 只返回状态/工具数/错误，不含 URL、凭据、上游 schema。
 - 日志：SDK 的 `tool ok` 行带 `module_id`/`instance_id`/`tool`/`duration_ms`；
   bridge 再加 `upstream=<name>`。工具名本身带 `s_<upstream>_` 前缀，可双重归因。
@@ -217,8 +240,10 @@ grep -R -F "$TOKEN" . /tmp/bridge_grep/stdout.txt /tmp/bridge_grep/stderr.txt \
 - `structuredContent` 不单独回传（多数上游同时给 text；避免一份结果两倍上下文）。
 - 单个上游 `inputSchema` > 16 KB 时降级为宽松 object schema 并 warning（否则整个上游
   的注册都会被一帧 manifest 上限拖死）。
-- Docker 镜像假设 `vade-sdk==0.1.*` 可从部署用索引安装；本仓库不带 SDK 源码。
-- `module.status` 事件 SDK 0.1 没有出口；健康度通过 `BridgeManager.status()` 与日志体现。
+- Docker 镜像假设 `vade-sdk==0.2.*` 可从部署用索引安装；本仓库不带 SDK 源码。
+- `BridgeManager.status()` 和 `bridge upstream health changed` 是进程内观测，
+  不会伪造 Core 的 `module.status`。现行冻结 C‑05 心跳只有负载与并发量，
+  `module/event` 尚未实现。Core 拓扑不能据此自动反映独立的上游断线。
 - SDK 通用 `check()` 把「零工具」当错误；本模块在 `BridgeApp.check()` 中只放行这一条
   （core registry 接受零工具，M5 §四明确允许零工具启动），其余校验照旧。
 
