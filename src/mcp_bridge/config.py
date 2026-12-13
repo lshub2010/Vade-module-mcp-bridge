@@ -62,6 +62,7 @@ _BRIDGE_KEYS = {
     "max_timeout_ms",
     "poll_interval_s",
     "retry_interval_s",
+    "health_page",
 }
 _SERVER_KEYS = {
     "name",
@@ -117,6 +118,7 @@ class BridgeConfig:
     poll_interval_s: float = 300.0
     retry_interval_s: float = 30.0
     source: Path | None = None
+    health_page: bool = False
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -277,6 +279,7 @@ def parse_config(raw: Mapping[str, Any], *, source: Path | None = None) -> Bridg
     if unknown_bridge:
         raise ConfigError(f"bridge: unknown key(s) {unknown_bridge}; allowed: {sorted(_BRIDGE_KEYS)}")
 
+    health_page = _require_type(bridge.get("health_page", False), bool, "bridge.health_page")
     split_instances = bridge.get("split_instances", True)
     if not isinstance(split_instances, bool):
         raise ConfigError("bridge.split_instances: must be a boolean")
@@ -341,6 +344,7 @@ def parse_config(raw: Mapping[str, Any], *, source: Path | None = None) -> Bridg
         max_timeout_ms=max_timeout_ms,
         poll_interval_s=float(poll_interval_s),
         retry_interval_s=float(retry_interval_s),
+        health_page=health_page,
         source=source,
     )
 
