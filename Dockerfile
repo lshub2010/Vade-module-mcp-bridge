@@ -2,7 +2,7 @@
 #   docker build -t vade-mcp-bridge .
 #
 # The official SDK is installed from the package index (the deployment image
-# registry mirrors `vade-sdk==0.1.*`). No packaging step: the module is run as
+# registry mirrors `vade-sdk==0.2.*`). No packaging step: the module is run as
 # `python -m mcp_bridge`, so the source tree on PYTHONPATH is enough.
 FROM python:3.12-slim
 
@@ -17,7 +17,7 @@ WORKDIR /app
 
 # vade-sdk carries the Noise/WS client; websockets + cryptography are its
 # runtime wheels. No MCP SDK is installed: the bridge speaks JSON-RPC itself.
-RUN pip install --no-cache-dir "vade-sdk==0.1.*" "websockets>=13" "cryptography>=42"
+RUN pip install --no-cache-dir "vade-sdk==0.2.*" "websockets>=13" "cryptography>=42"
 
 COPY src /app/src
 COPY config.example.toml /app/config.example.toml
