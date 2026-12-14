@@ -377,3 +377,29 @@ async def test_manager_logs_carry_upstream_and_no_arguments():
         assert "do-not-log-me" not in logger.text()
     finally:
         await manager.stop()
+
+
+async def test_bridge_result_fits_c01_with_escaped_content_and_metadata():
+    import json
+    from mcp_bridge.tools import MAX_WIRE_RESULT_BYTES
+
+    srv = server("notes")
+    source = '🌏\t"\\\n\x01' * 35_000
+    client = FakeClient(srv, [tool("read")])
+
+    async def canned(name, arguments, timeout=None):
+        return {"content": [
+            {"type": "text", "text": source},
+            {"type": "image", "mimeType": "image/png", "data": "AAAA"},
+        ]}
+
+    client.call_tool = canned
+    manager = manager_for([srv], ClientRegistry({"notes": client}))
+    await manager.preflight()
+    result = await manager.invoke(manager.bindings[0], {})
+    assert result["truncated"] and len(result["text"]) > 100
+    assert source.startswith(result["text"])
+    assert result["parts"] == [{"type": "image", "mime": "image/png", "size": 3}]
+    assert len(json.dumps(result, ensure_ascii=False).encode()) <= MAX_WIRE_RESULT_BYTES
+    envelope = {"jsonrpc": "2.0", "id": "f" * 32, "result": {"ok": True, "result": result}}
+    assert len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode()) <= 65519

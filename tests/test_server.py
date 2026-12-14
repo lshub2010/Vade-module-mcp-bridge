@@ -252,3 +252,47 @@ async def test_tool_spec_proxy_signature_is_not_used_for_arguments():
     import inspect
 
     assert inspect.iscoroutinefunction(spec.fn)
+
+
+async def test_oversized_table_is_bounded_identically_before_registration_and_updates():
+    config = BridgeConfig(servers=(ServerConfig(name="fake", transport="http"),), health_page=True)
+    app, manager = build_app(config, plan_for(config), logger=RecordingLogger())
+    # Individual schemas are all valid, but their combined declaration cannot
+    # fit a frame. No actual upstream connection or executable tool is used.
+    definitions = [
+        {"name": f"label{i:02}", "description": "审阅",
+         "inputSchema": {"type": "object", "properties": {
+             "label": {"type": "string", "description": "字" * 5000},
+         }}}
+        for i in range(12)
+    ]
+    client = FakeClient(config.servers[0], definitions)
+    manager._client_factory = ClientRegistry({"fake": client})
+    initial = await manager.preflight()
+    for binding in initial.bindings:
+        app.add_tool(make_tool_spec(binding, manager))
+    assert len(initial.bindings) == 4 and len(initial.truncated) == 8
+    assert any("single-frame" in warning for warning in initial.warnings)
+    assert app.tool_names == tuple(binding.proxy_name for binding in manager.bindings)
+    assert all(entry["risk"] == "high" and entry["input_schema"] == definitions[0]["inputSchema"]
+               for entry in app.manifest()["capabilities"]["tools"])
+
+    def check_frame(method, manifest):
+        message = {"jsonrpc": "2.0", "id": "f" * 64, "method": method, "params": manifest}
+        assert len(json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode()) <= 65519
+
+    check_frame("module/register", app.manifest())
+    link = FakeTransport()
+    app._transport = link
+    client.set_tools(list(reversed(definitions)))
+    assert not await manager.refresh()
+    assert not link.requests
+    client.set_tools(definitions[1:])
+    assert await manager.refresh("list_changed")
+    (method, updated), = link.requests
+    assert method == "module/capabilities.update"
+    check_frame(method, updated)
+    assert app.manifest() == updated
+    assert app.tool_names == tuple(binding.proxy_name for binding in manager.bindings)
+    assert app.tool_names[0] == "s_fake_label01"
+    await manager.stop()

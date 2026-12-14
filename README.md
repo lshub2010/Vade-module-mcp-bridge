@@ -4,6 +4,9 @@
 注册；上游工具变了就全量 `capabilities.update`；**一个上游一个实例**，故障互不影响。
 上游 MCP server 不是 Vade 模块，不握手、不注册、不能被路由（D37/D39）。
 
+本模块独立开发、测试和部署。业务实现只在本仓，跨模块协作由 Core 路由，不直接调用其他模块。
+`--check` 是本地清单检查，不证明联网或审批已通过；`--standalone` **不经过 Core 审批**，仅对受信输入使用。
+
 ## 目录
 
 ```
@@ -18,7 +21,7 @@ mcp_bridge/
 │   ├── diagnostics.py        可选 C-19 只读上游健康摘要
 │   └── server.py             ModuleApp / ToolSpec / 启动接线
 ├── tests/fake_mcp_server.py  假上游（stdio + HTTP，同一张工具表）
-├── tests/                    98 个测试，不需要 core / 外网
+├── tests/                    离线测试（部分适配器用例需要 SDK）
 ├── Dockerfile
 └── .github/workflows/        CI（无 SDK 也能跑纯逻辑与传输测试）
 ```
@@ -26,11 +29,12 @@ mcp_bridge/
 ## 快速开始
 
 ```bash
-# 在模块仓库根目录执行，先将同一版 Vade 的 0.2.x SDK wheel 放到 ../wheels。
-# 此目录只放一个对应版本的 SDK wheel。连接 Core 另需 C-01 的 vade_protocol
-# Python 绑定和本机原生库；只用独立模式可省略 [core]。
-python -m pip install ../wheels/vade_sdk-0.2.*.whl -e '.[core]'
-cp config.example.toml bridge.toml       # 按需改上游；示例有 fake 与 kb 两个
+# 在本模块独立仓内用自己的 Python 3.12 虚拟环境。../wheels 只放一个
+# 经校验且符合 pyproject.toml 版本约束的 SDK wheel，不能用 Core 的 venv。
+python -m pip install ../wheels/vade_sdk-*.whl -e '.[core]'
+python -m pip check
+python -m pip install pytest pytest-asyncio
+cp -n config.example.toml bridge.toml       # 按需改上游；示例有 fake 与 kb 两个
 export BRIDGE_CONFIG=$PWD/bridge.toml
 export BRIDGE_UPSTREAM=fake              # 拆实例：这个进程只服务 fake
 ```
@@ -40,17 +44,19 @@ export BRIDGE_UPSTREAM=fake              # 拆实例：这个进程只服务 fak
 PYTHONPATH=src python -m mcp_bridge --standalone s_fake_echo --args '{"text":"hi"}'
 # {"ok": true, "result": {"text": "echo: hi", "parts": [], "is_error": false, "truncated": false}}
 
-PYTHONPATH=src python -m mcp_bridge --standalone s_fake_delete_all --args '{}'
-# stderr 会先打印：WARNING: tool s_fake_delete_all has risk=high; --standalone runs it
-# without an approval gate. Under core the same call requires approval.
 ```
 
-接 core（**不改 SDK 的 CLI**，拆实例靠环境变量）：
+连接 Core 还需要同构建、同平台的 C-01 绑定目录（`vade_protocol.py` 与配套原生库）在 `PYTHONPATH`。
+先将**本实例**公钥加入 Core 白名单，妥善保存对应的 `MODULE_KEY_PATH`；设置可信的 `CORE_PUBLIC_KEY`
+（Noise 公钥，64 位十六进制）及 `VADE_CORE_URL`（证书受信、主机名匹配的 `wss://` 地址）。
+不要用浏览器配对码、管理员令牌或 TLS 指纹替代公钥。
+
+拆实例使用独立的工作目录、私钥和 `BRIDGE_UPSTREAM`，下列命令择一：
 
 ```bash
-BRIDGE_UPSTREAM=fake python -m mcp_bridge --core wss://core:8443   # instance_id=mcp-bridge-fake
-BRIDGE_UPSTREAM=kb   python -m mcp_bridge --core wss://core:8443   # instance_id=mcp-bridge-kb
-BRIDGE_UPSTREAM=all  python -m mcp_bridge --core wss://core:8443   # 兼容模式：mcp-bridge-all
+BRIDGE_UPSTREAM=fake python -m mcp_bridge --core "${VADE_CORE_URL:?}"   # instance_id=mcp-bridge-fake
+BRIDGE_UPSTREAM=kb   python -m mcp_bridge --core "${VADE_CORE_URL:?}"   # instance_id=mcp-bridge-kb
+BRIDGE_UPSTREAM=all  python -m mcp_bridge --core "${VADE_CORE_URL:?}"   # 兼容模式：mcp-bridge-all
 ```
 
 `bridge.split_instances = false` 等价于 `BRIDGE_UPSTREAM=all`；两者同时要求「只跑一个
@@ -112,7 +118,9 @@ mangle("fake", "delete-all") == "s_fake_delete_all"
 
 - 上游名里的 `-` `.` `/` 大小写等都清洗成 `[a-z0-9_]`；总长 ≤64。
 - 冲突（清洗后同名、截断后同名）追加 `_2`、`_3`；100 次仍冲突则跳过并 warning。
-- 单实例 ≤64 个工具；超出按 `(上游名, 工具名)` 排序截断，warning 写明被丢的尾巴。
+- 单实例 ≤64 个工具；超出按 `(上游名, 工具名)` 排序截断，warning 说明裁减情况。
+  首次注册和后续能力更新还须满足 C-01 的单帧预算。即便不到 64 个，也可能按相同顺序
+  剔除末尾工具；不会为了塞入更多工具而放宽参数 schema。如果第一个工具也放不下，发布失败。
 - 风险优先级：`tool_risk` 显式声明 > 上游 annotation（只信布尔 `true`）> `risk_default`。
   **上游没声明风险 = high**；`destructiveHint=true` = high；`readOnlyHint=true` = low。
 - `idempotent` 上游没声明就是 `false`。
@@ -128,7 +136,8 @@ mangle("fake", "delete-all") == "s_fake_delete_all"
 
 - `text` 累加；image/audio/resource/resource_link **只返回元数据**，绝不内联 base64；
   resource 的 text/blob 正文不出现（`size` 是解码后的字节数）。
-- 序列化后总大小 ≤ 2 MB；超限截断并 `truncated: true`（UTF-8 边界安全）。
+- 独立格式转换的默认上限为 2 MiB，不是可传输结果大小。经 Bridge 返回给 Core 的工具结果
+  按实际 JSON（含转义与元数据）限制在 **48 KiB** 以内，超限标 `truncated: true`。
 - 上游 JSON-RPC 错误映射到 C-04：`-32601 → NOT_FOUND`、`-32602 → INVALID_ARGUMENT`、
   `-32603 → INTERNAL`、`-32000..-32099 → UNAVAILABLE`；HTTP 401/403/404/429/5xx →
   `AUTH_FAILED`/`PERMISSION_DENIED`/`NOT_FOUND`/`OVERLOADED`/`UNAVAILABLE`。
@@ -169,7 +178,7 @@ mangle("fake", "delete-all") == "s_fake_delete_all"
 {"jsonrpc":"2.0","id":7,"result":{"accepted":true,"cap_epoch":3}}
 ```
 
-> `input_schema` 来自上游原文。SDK 0.1 的 `ToolSpec` 只能从函数签名推导 schema，
+> `input_schema` 来自上游原文。SDK 的 `ToolSpec` 只能从函数签名推导 schema，
 > 这里用 `object.__setattr__` 替换 `fn` 与 `input_schema`（README 与 `server.py`
 > 都注明）。若按签名重建，enum/嵌套/描述会丢，模型拿到的参数契约就是错的。
 
@@ -196,18 +205,57 @@ mangle("fake", "delete-all") == "s_fake_delete_all"
 {"level":"info","instance_id":"mcp-bridge-kb","msg":"upstream connected","transport":"http","upstream":"kb"}
 ```
 
+## 容器
+
+在**本模块仓库根目录**构建，不依赖 Core 的源码树。使用全新的 `dist/container`，只放一个
+满足 `pyproject.toml` 约束且已核验的 SDK wheel，以及经审核的目标 Linux 架构依赖。
+下例在目标架构的 Linux Docker 主机上执行（POSIX shell）：
+
+```bash
+set -eu
+mkdir -p dist
+mkdir dist/container
+cp ../wheels/vade_sdk-*.whl dist/container/
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/dist/container:/wheels" \
+  python:3.12-slim python -m pip download --no-cache-dir --only-binary=:all: \
+  -d /wheels 'setuptools>=68' wheel packaging 'websockets>=13' 'cryptography>=42'
+docker build -t vade-mcp-bridge:local .
+docker run --rm --network=none vade-mcp-bridge:local --check
+```
+
+**可选：用已核验的一对发行 wheel 构建。** 默认源码构建仍遵守 `pyproject.toml`，不能仅替换为不兼容的新版 SDK。
+如已有配套发行制品，用全新的 `dist/container`，放入上述依赖 wheel，以及同批的一个 `vade_sdk-*.whl`
+和一个 `mcp_bridge_module-*.whl`。当前检出的 `manifest.json` 必须与发行模块一致。
+从独立可信的核验记录取得两份小写 SHA-256，不要把待验证文件的自算值当作信任依据。
+此模式直接安装这对 wheel，不修改源码版本或跳过依赖检查。摘要缺失/错误、依赖不匹配、清单不一致都会停止构建。
+
+```bash
+docker build --build-arg VADE_SDK_SHA256="${VADE_SDK_SHA256:?}" \
+  --build-arg VADE_MODULE_SHA256="${VADE_MODULE_SHA256:?}" -t vade-mcp-bridge:pair .
+docker run --rm --network=none vade-mcp-bridge:pair --check
+```
+
+下载步骤要访问软件源；镜像中的 pip **只使用本地 wheel**。镜像自带 SDK，入口直接接收模块参数。
+联机时给每个实例挂独立持久卷 `/data`（uid 10001 可写，保留 `/data/module.key`），将匹配的 Linux
+C-01 绑定目录只读挂到 `/opt/vade-protocol`。运行时传入 `CORE_PUBLIC_KEY` 和 `--core wss://…`，
+不要在构建上下文放 Core 配置、实例私钥或凭据。裸进程与容器的真实调用一致性须另验。
+
+实际连接需将审核过的 `bridge.toml` 挂到 `/data/bridge.toml`，分别选择 `BRIDGE_UPSTREAM` 和数据卷。
+示例的 `tests/fake_mcp_server.py` 是开发夹具，不在运行镜像内；stdio 上游必须另行提供受信可执行文件。
+`--check` 只验证无上游的静态清单，不探测上游健康。
+
 ## 五道门 / 验证
 
 ```bash
-python -m pytest tests -q          # 98 passed（本机 Python 3.14；3.12 CI 同）
+python -m pytest tests -q -rs
 PYTHONPATH=src python -m mcp_bridge --check        # exit 0（零工具是合法状态）
 BRIDGE_UPSTREAM=fake PYTHONPATH=src python -m mcp_bridge --standalone s_fake_echo --args '{"text":"hi"}'
 ```
 
 - **独立运行**：上面的 standalone 命令（测试 `tests/test_cli.py` 用子进程跑同一命令）。
 - **独立测试**：`tests/` 不启 core、不访问外网；stdio 用真子进程，HTTP 用 127.0.0.1。
-- **独立部署**：`Dockerfile`（不依赖本地 SDK 源码；SDK 从部署索引安装）；本环境没有
-  vade-sdk 的公网索引，未实际 `docker build`。
+- **独立部署**：见上文。以实际镜像构建、启动及调用对照为准。
+
 - **独立失败**：`tests/test_manager.py::test_split_instances_are_isolated`——kb 掉线时
   gh 调用不受影响；测试里一个上游掉线/重连不改变另一个上游的工具表。
 - **独立观测**：每行 JSON 带 `module_id` / `instance_id`；调用行带 `tool` /
@@ -240,10 +288,12 @@ grep -R -F "$TOKEN" . /tmp/bridge_grep/stdout.txt /tmp/bridge_grep/stderr.txt \
 - `structuredContent` 不单独回传（多数上游同时给 text；避免一份结果两倍上下文）。
 - 单个上游 `inputSchema` > 16 KB 时降级为宽松 object schema 并 warning（否则整个上游
   的注册都会被一帧 manifest 上限拖死）。
-- Docker 镜像假设 `vade-sdk==0.2.*` 可从部署用索引安装；本仓库不带 SDK 源码。
-- `BridgeManager.status()` 和 `bridge upstream health changed` 是进程内观测，
-  不会伪造 Core 的 `module.status`。现行冻结 C‑05 心跳只有负载与并发量，
-  `module/event` 尚未实现。Core 拓扑不能据此自动反映独立的上游断线。
+- 容器使用本地提供的 SDK wheel；上游进程及其依赖不自动安装。
+- 在提供 `ModuleApp.set_service_health` 的配套 SDK 上，桥接器只把本实例的聚合状态
+  （`ok/degraded/offline/unknown`）附到常规 `module/heartbeat`，不附带错误正文或上游信息，
+  不新增 RPC 或额外探测，也不靠主动断开模拟掉线。分实例时只报告本实例。
+  使用旧 SDK 时保留本地状态，不假定 Core 能显示。可选 C-19 页面独立于心跳；
+  状态能上报不等于工具已摘除或拓扑端到端验收通过。
 - SDK 通用 `check()` 把「零工具」当错误；本模块在 `BridgeApp.check()` 中只放行这一条
   （core registry 接受零工具，M5 §四明确允许零工具启动），其余校验照旧。
 
@@ -257,7 +307,6 @@ HTTPS，明文在 bridge 进程内可见）；bridge → core 才进 Noise。接
 
 ```bash
 python -m pytest tests -q
-# 98 passed
 ```
 
 SDK 不在时，`tests/test_server.py` 与 `tests/test_cli.py` 自动 skip；纯逻辑、配置、

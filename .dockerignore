@@ -1,0 +1,8 @@
+# No checkout history, local configuration, private keys, or runtime data.
+**
+!Dockerfile
+!pyproject.toml
+!manifest.json
+!src/mcp_bridge/*.py
+!dist/container/*.whl
+!config.example.toml

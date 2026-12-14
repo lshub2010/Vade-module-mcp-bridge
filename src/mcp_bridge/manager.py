@@ -24,7 +24,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
 
 from .config import ServerConfig
 from .tools import (
-    MAX_RESULT_BYTES,
+    MAX_WIRE_RESULT_BYTES,
     MAX_TOOL_NAME,
     NamePlan,
     clean_description,
@@ -195,6 +195,8 @@ class BridgeManager:
         poll_interval_s: float = 300.0,
         retry_interval_s: float = 30.0,
         logger: Any = None,
+        report_health: Callable[[str], Any] | None = None,
+        table_capacity: Callable[[Sequence[ToolBinding]], int] | None = None,
     ) -> None:
         self._servers = tuple(servers)
         # A one-server aggregate is legal; production passes the resolved plan.
@@ -226,6 +228,10 @@ class BridgeManager:
         self._refresh_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._logged_warnings: set[str] = set()
+        self._report_health = report_health
+        self._table_capacity = table_capacity
+        self._last_reported_health: str | None = None
+        self._publish_health()
 
     # ------------------------------------------------------------- properties
     @property
@@ -275,7 +281,21 @@ class BridgeManager:
         self._logged_warnings.add(message)
         self._log("warning", message, **fields)
 
-    # ------------------------------------------------------ local health only
+    # --------------------------------------------------------- service health
+    def _publish_health(self) -> None:
+        """Copy only the aggregate enum into the SDK's next normal heartbeat."""
+        if self._preflighting or not callable(self._report_health):
+            return
+        try:
+            health = self.status()["state"]
+            if health != self._last_reported_health:
+                self._report_health(health)
+                self._last_reported_health = health
+        except Exception:
+            # Reporting must not change discovery, capabilities, or retries.
+            # A callback's exception can contain local diagnostic information.
+            self._warn_once("service health reporting unavailable")
+
     def _observe(self, state: _ServerState, health: str, reason: str) -> None:
         """Log transitions only. Neither cached tools nor errors prove liveness."""
         if self._preflighting:
@@ -299,6 +319,7 @@ class BridgeManager:
         state.tools = 0
         state.last_error = None
         self._observe(state, "offline", "transport_closed")
+        self._publish_health()
 
     def _watch(self, name: str, client: McpClient) -> None:
         def disconnected() -> None:
@@ -411,9 +432,31 @@ class BridgeManager:
             state.last_seen = time.time()
             self._tool_cache[name] = tools
             results[name] = tools
+        # Publish once per observation cycle, not one intermediate aggregate
+        # for each success/failure as concurrent discoveries finish.
+        self._publish_health()
         return results
 
     # --------------------------------------------------------------- publish
+    def _prepare(self, tools_by_server: Mapping[str, list[dict[str, Any]]]) -> BuildOutcome:
+        outcome = build_bindings(
+            self._servers, tools_by_server, max_tools=self._max_tools,
+            max_timeout_ms=self._max_timeout_ms,
+        )
+        if not self._table_capacity or not outcome.bindings:
+            return outcome
+        count = self._table_capacity(outcome.bindings)
+        if not 0 < count <= len(outcome.bindings):
+            raise ValueError("no valid capability table fits a single frame")
+        if count == len(outcome.bindings):
+            return outcome
+        # Keep the manager, the SDK table and the Core manifest identical.
+        # Never replace a real upstream schema with a permissive one for space.
+        dropped = tuple((item.server, item.tool) for item in outcome.bindings[count:])
+        warning = f"{len(dropped)} tool(s) dropped by the single-frame capability budget (sorted tail)"
+        return BuildOutcome(outcome.bindings[:count], outcome.skipped, dropped + outcome.truncated,
+                            (*outcome.warnings, warning))
+
     async def preflight(self) -> BuildOutcome:
         """Discover once and hold the table locally, before registration.
 
@@ -424,16 +467,11 @@ class BridgeManager:
         self._preflighting = True
         try:
             tools_by_server = await self._discover_all()
+            outcome = self._prepare(tools_by_server)
+            self._remember(outcome)
         finally:
             self._preflighting = False
-        outcome = build_bindings(
-            self._servers,
-            tools_by_server,
-            max_tools=self._max_tools,
-            max_timeout_ms=self._max_timeout_ms,
-        )
-        self._remember(outcome)
-        await self._close_clients()
+            await self._close_clients()
         self._log(
             "info",
             "preflight discovery complete",
@@ -466,12 +504,7 @@ class BridgeManager:
                         upstream=server.name,
                         tools=len(self._tool_cache[server.name]),
                     )
-            outcome = build_bindings(
-                self._servers,
-                effective,
-                max_tools=self._max_tools,
-                max_timeout_ms=self._max_timeout_ms,
-            )
+            outcome = self._prepare(effective)
             for warning in outcome.warnings:
                 self._warn_once(warning)
 
@@ -586,6 +619,7 @@ class BridgeManager:
             state.tools = 0
             state.last_error = None
             self._observe(state, "unknown", "intentional_close")
+        self._publish_health()
         for client in clients:
             try:
                 await client.close()
@@ -694,7 +728,7 @@ class BridgeManager:
         finally:
             if ephemeral:
                 await self._quiet_close(client)
-        result = convert_call_result(raw, MAX_RESULT_BYTES)
+        result = convert_call_result(raw, MAX_WIRE_RESULT_BYTES)
         self._log(
             "info",
             "upstream call ok",

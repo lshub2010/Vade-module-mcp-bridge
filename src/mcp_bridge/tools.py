@@ -20,6 +20,7 @@ __all__ = [
     "MAX_TOOL_NAME",
     "MAX_DESCRIPTION_LEN",
     "MAX_RESULT_BYTES",
+    "MAX_WIRE_RESULT_BYTES",
     "MAX_SCHEMA_BYTES",
     "RISKS",
     "SkippedTool",
@@ -40,6 +41,9 @@ __all__ = [
 MAX_TOOL_NAME = 64
 MAX_DESCRIPTION_LEN = 512
 MAX_RESULT_BYTES = 2 * 1024 * 1024
+# The M5 ceiling is not a C-01 frame budget. Leave space for RPC metadata
+# and match fs, shell, web and model on the protocol-facing path.
+MAX_WIRE_RESULT_BYTES = 48 * 1024
 MAX_SCHEMA_BYTES = 16 * 1024
 MAX_MESSAGE_LEN = 300
 RISKS = ("low", "medium", "high")
@@ -388,16 +392,23 @@ def convert_call_result(result: Any, max_bytes: int = MAX_RESULT_BYTES) -> dict[
     output["text"] = text
     output["truncated"] = truncated
 
-    # Hard guarantee: the serialised JSON result never exceeds the cap by more
-    # than the fixed envelope keys (which are tiny). Shrink the text if needed.
-    while len(json.dumps(output, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > max_bytes:
-        current = len(output["text"].encode("utf-8"))
-        if current == 0:
-            break
-        overflow = len(json.dumps(output, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) - max_bytes
-        target = max(0, current - overflow - 32)
-        output["text"] = _truncate_utf8(output["text"], target)
+    # Escaped controls cost up to six JSON bytes per source character.
+    # Subtracting their serialized overhead from raw UTF-8 can erase the
+    # entire result. Instead keep a maximal, Unicode-safe text prefix.
+    def encoded_size() -> int:
+        return len(json.dumps(output, ensure_ascii=False).encode("utf-8"))
+
+    if encoded_size() > max_bytes:
         output["truncated"] = True
+        low, high = 0, len(text)
+        while low < high:
+            mid = (low + high + 1) // 2
+            output["text"] = text[:mid]
+            if encoded_size() <= max_bytes:
+                low = mid
+            else:
+                high = mid - 1
+        output["text"] = text[:low]
     return output
 
 
