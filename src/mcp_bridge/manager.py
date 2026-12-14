@@ -376,6 +376,19 @@ class BridgeManager:
         epoch = self._health_epoch
         names = [server.name for server in self._servers]
         tasks = {name: asyncio.create_task(self._discover_one(self._by_server[name])) for name in names}
+        try:
+            return await self._collect(tasks, epoch)
+        finally:
+            # One cancelled probe must not leave its siblings starting children
+            # after stop/preflight has already closed the transport table.
+            for task in tasks.values():
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+    async def _collect(
+        self, tasks: Mapping[str, asyncio.Task[Any]], epoch: int,
+    ) -> dict[str, list[dict[str, Any]]]:
         results: dict[str, list[dict[str, Any]]] = {}
         for name, task in tasks.items():
             try:
@@ -632,6 +645,18 @@ class BridgeManager:
         return any(not state.connected for state in self._states.values())
 
     async def _loop(self) -> None:
+        try:
+            await self._poll()
+        finally:
+            # The SDK owns the event loop and may cancel remaining tasks on
+            # exit without calling stop(). Only the active generation owns
+            # these clients. Explicit stop() detaches this task and cleans up.
+            if self._loop_task is asyncio.current_task():
+                self._running = False
+                self._loop_task = None
+                await self._close_clients()
+
+    async def _poll(self) -> None:
         while self._running:
             delay = self._retry_interval if self._needs_retry() else self._poll_interval
             woken = False
