@@ -203,7 +203,7 @@ class StdioClient(McpClient):
         try:
             result = await self._request("initialize", _initialize_params(), timeout=self.server.connect_timeout_s)
             await self._notify("notifications/initialized")
-        except Exception:
+        except (asyncio.CancelledError, Exception):
             await self.close()
             raise
         self._connected = True
@@ -414,11 +414,14 @@ class StdioClient(McpClient):
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
                 except asyncio.TimeoutError:  # pragma: no cover - unkillable process
                     pass
-        for task in (self._reader, self._stderr):
-            if task is not None and not task.done():
+        # Join readers and pending protocol replies before the SDK closes its
+        # loop. Keep stable references as completion callbacks mutate the set.
+        tasks = [t for t in (self._reader, self._stderr, *self._background)
+                 if t is not None and t is not asyncio.current_task()]
+        for task in tasks:
+            if not task.done() and not task.cancelling():
                 task.cancel()
-        for task in list(self._background):
-            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         self._background.clear()
         self._reader = None
         self._stderr = None
