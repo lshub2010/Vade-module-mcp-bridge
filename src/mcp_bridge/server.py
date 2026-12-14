@@ -186,8 +186,31 @@ def build_app(
     async def _apply(bindings: Sequence[ToolBinding]) -> Mapping[str, Any]:
         return await apply_bindings(app, manager, bindings)
 
+    def _table_capacity(bindings: Sequence[ToolBinding]) -> int:
+        # The 64-tool count and per-schema cap do not bound their combined
+        # JSON size. Measure the actual SDK projection including UI fallback;
+        # reserve room for the longer capabilities.update request envelope.
+        specs = [(b.proxy_name, make_tool_spec(b, manager)) for b in bindings]
+
+        def fits(n: int) -> bool:
+            manifest = app._manifest_with(dict(specs[:n]))
+            body = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return len(body) + 256 <= app.max_payload
+
+        if fits(len(specs)):
+            return len(specs)
+        low, high = 0, len(specs) - 1
+        while low < high:
+            mid = (low + high + 1) // 2
+            if fits(mid):
+                low = mid
+            else:
+                high = mid - 1
+        return low
+
     manager = BridgeManager(
         plan.servers,
+        table_capacity=_table_capacity,
         apply=_apply,
         split_instance=plan.mode == "split",
         max_tools=config.max_tools,
@@ -195,6 +218,8 @@ def build_app(
         poll_interval_s=config.poll_interval_s,
         retry_interval_s=config.retry_interval_s,
         logger=hook,
+        # Older SDKs have no heartbeat extension; never simulate a disconnect.
+        report_health=getattr(app, "set_service_health", None) if plan.servers else None,
     )
 
     if show_health:
