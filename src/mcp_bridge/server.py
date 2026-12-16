@@ -157,6 +157,42 @@ class _RegistrationHook:
         self.emit("error", message, **fields)
 
 
+def _instance(*, instance_id: str, pages: list[dict[str, Any]], logger: Any = None) -> Any:
+    return _make_sdk_app_class()(
+        module_id=MODULE_ID,
+        version=MODULE_VERSION,
+        concurrency="pooled",
+        display_name="MCP 桥接",
+        priority=0,
+        capabilities=["tools"],
+        instance_id=instance_id,
+        max_concurrency=8,
+        ui_pages=pages,
+        logger=logger,
+    )
+
+
+def _setup_only_app() -> Any:
+    # D112: authenticated SDK pairing only. Do not construct BridgeManager,
+    # discover tools, read TOML, or derive any upstream from the environment.
+    lines = (
+        "此实例仅用于验证接入。未配置上游，工具数为 0。",
+        "要使用工具，请由运维按模块说明独立部署 MCP 桥接，为每个上游单独配置并登记。",
+        "请勿在会话中发送密钥。完成验证后，可在管理页停用或撤销这个验证实例。",
+    )
+    page = {
+        "id": "bridge_setup",
+        "title": "接入说明（无上游）",
+        "version": 1,
+        "schema": {
+            "type": "column",
+            "props": {"gap": "m"},
+            "children": [{"type": "text", "props": {"text": line}} for line in lines],
+        },
+    }
+    return _instance(instance_id="main", pages=[page])
+
+
 def build_app(
     config: BridgeConfig,
     plan: InstancePlan,
@@ -164,18 +200,10 @@ def build_app(
     logger: Any = None,
 ) -> tuple[Any, BridgeManager]:
     """Build the app and manager for this instance (no upstream I/O yet)."""
-    sdk_app_class = _make_sdk_app_class()
     show_health = config.health_page is True and bool(plan.servers)
-    app = sdk_app_class(
-        module_id=MODULE_ID,
-        version=MODULE_VERSION,
-        concurrency="pooled",
-        display_name="MCP 桥接",
-        priority=0,
-        capabilities=["tools"],
+    app = _instance(
         instance_id=plan.instance_id,
-        max_concurrency=8,
-        ui_pages=[health_page()] if show_health else [],
+        pages=[health_page()] if show_health else [],
         logger=logger,
     )
     hook = _RegistrationHook(app.log)
