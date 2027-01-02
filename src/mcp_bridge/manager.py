@@ -178,6 +178,8 @@ class _ServerState:
     tools: int = 0
     last_error: str | None = None
     last_seen: float | None = None
+    health: str = "unknown"
+    reason: str = "unobserved"
 
 
 class BridgeManager:
@@ -189,11 +191,14 @@ class BridgeManager:
         client_factory: Callable[[ServerConfig, Any], McpClient] = make_client,
         max_tools: int = 64,
         max_timeout_ms: int = 600_000,
+        split_instance: bool | None = None,
         poll_interval_s: float = 300.0,
         retry_interval_s: float = 30.0,
         logger: Any = None,
     ) -> None:
         self._servers = tuple(servers)
+        # A one-server aggregate is legal; production passes the resolved plan.
+        self._split_instance = len(self._servers) == 1 and split_instance is not False
         self._by_server = {server.name: server for server in self._servers}
         self._apply = apply
         self._client_factory = client_factory
@@ -215,6 +220,8 @@ class BridgeManager:
         self._cap_epoch: int | None = None
         self._last_reason = "startup"
         self._running = False
+        self._preflighting = False
+        self._health_epoch = 0
         self._loop_task: asyncio.Task[Any] | None = None
         self._refresh_lock = asyncio.Lock()
         self._wake = asyncio.Event()
@@ -268,15 +275,65 @@ class BridgeManager:
         self._logged_warnings.add(message)
         self._log("warning", message, **fields)
 
+    # ------------------------------------------------------ local health only
+    def _observe(self, state: _ServerState, health: str, reason: str) -> None:
+        """Log transitions only. Neither cached tools nor errors prove liveness."""
+        if self._preflighting:
+            state.health, state.reason = "unknown", "preflight"
+            return
+        previous = state.health
+        state.health, state.reason = health, reason
+        if previous != health:
+            self._log(
+                "warning" if health in {"offline", "degraded"} else "info",
+                "bridge upstream health changed",
+                upstream=state.name,
+                previous=previous,
+                state=health,
+                reason=reason,
+            )
+
+    def _lost(self, name: str) -> None:
+        state = self._states[name]
+        state.connected = False
+        state.tools = 0
+        state.last_error = None
+        self._observe(state, "offline", "transport_closed")
+
+    def _watch(self, name: str, client: McpClient) -> None:
+        def disconnected() -> None:
+            # Late callbacks from a closed/replaced transport (including a
+            # recycled client object) must not mark its successor offline.
+            if self._clients.get(name) is not client or client.on_disconnect is not disconnected:
+                return
+            if not client.connected:
+                self._lost(name)
+            self._wake.set()
+
+        client.on_disconnect = disconnected
+
+    def _probe_failed(self, state: _ServerState, client: McpClient | None, code: str) -> None:
+        # A failed probe over a still-open transport is not a disconnect.
+        # Once loss is known, do not recover to degraded on a failed retry.
+        if state.health == "offline":
+            return
+        if code == "UNAVAILABLE" and client is not None and not client.connected:
+            self._observe(state, "offline", "unreachable")
+        else:
+            self._observe(state, "degraded", "probe_failed")
+
     # -------------------------------------------------------------- discovery
     async def _discover_one(self, server: ServerConfig) -> list[dict[str, Any]]:
         client = self._clients.get(server.name)
         if client is None or not client.connected:
             if client is not None:
+                if self._states[server.name].connected:
+                    self._lost(server.name)
+                self._clients.pop(server.name, None)
                 await client.close()
             client = self._client_factory(server, self.log)
             client.on_tools_changed = self._wake.set
-            client.on_disconnect = self._wake.set
+            self._watch(server.name, client)
             self._clients[server.name] = client
             try:
                 await asyncio.wait_for(client.connect(), timeout=server.connect_timeout_s)
@@ -295,18 +352,24 @@ class BridgeManager:
         return [tool for tool in tools if isinstance(tool, Mapping)]
 
     async def _discover_all(self) -> dict[str, list[dict[str, Any]]]:
+        epoch = self._health_epoch
         names = [server.name for server in self._servers]
         tasks = {name: asyncio.create_task(self._discover_one(self._by_server[name])) for name in names}
         results: dict[str, list[dict[str, Any]]] = {}
         for name, task in tasks.items():
             try:
                 tools = await task
+                if epoch != self._health_epoch:
+                    continue
             except UpstreamFailure as exc:
+                if epoch != self._health_epoch:
+                    continue
                 state = self._states[name]
                 state.connected = False
                 state.tools = 0
                 state.last_error = sanitize_message(self._safe(exc.message))
                 client = self._clients.pop(name, None)
+                self._probe_failed(state, client, exc.code)
                 if client is not None:
                     await self._quiet_close(client)
                 self._log(
@@ -320,17 +383,29 @@ class BridgeManager:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # defensive: one bad client must not stop the others
+                if epoch != self._health_epoch:
+                    continue
                 state = self._states[name]
                 state.connected = False
                 state.tools = 0
                 state.last_error = sanitize_message(f"{type(exc).__name__}")
                 client = self._clients.pop(name, None)
+                self._probe_failed(state, client, "INTERNAL")
                 if client is not None:
                     await self._quiet_close(client)
                 self._log("warning", "upstream unavailable", upstream=name, error=state.last_error)
                 continue
+            # A last reply and EOF can arrive in the same event-loop tick.
+            # Never report an old reply as proof of a recovered connection.
+            client = self._clients.get(name)
+            if client is None:
+                continue  # intentional stop while discovery was pending
+            if not client.connected:
+                self._lost(name)
+                continue
             state = self._states[name]
             state.connected = True
+            self._observe(state, "ok", "discovered")
             state.tools = len(tools)
             state.last_error = None
             state.last_seen = time.time()
@@ -346,7 +421,11 @@ class BridgeManager:
         the upstream tools instead of registering empty and immediately
         updating. Clients are closed afterwards; the serving loop reconnects.
         """
-        tools_by_server = await self._discover_all()
+        self._preflighting = True
+        try:
+            tools_by_server = await self._discover_all()
+        finally:
+            self._preflighting = False
         outcome = build_bindings(
             self._servers,
             tools_by_server,
@@ -501,13 +580,17 @@ class BridgeManager:
     async def _close_clients(self) -> None:
         clients = list(self._clients.values())
         self._clients.clear()
+        self._health_epoch += 1
+        for state in self._states.values():
+            state.connected = False
+            state.tools = 0
+            state.last_error = None
+            self._observe(state, "unknown", "intentional_close")
         for client in clients:
             try:
                 await client.close()
             except Exception:
                 pass
-        for state in self._states.values():
-            state.connected = False
 
     def _needs_retry(self) -> bool:
         if self._pending_retry:
@@ -630,13 +713,27 @@ class BridgeManager:
 
     # ------------------------------------------------------------------ status
     def status(self) -> dict[str, Any]:
-        connected = [name for name, state in self._states.items() if state.connected]
-        critical_down = [
-            name for name, state in self._states.items() if self._by_server[name].critical and not state.connected
-        ]
-        if not connected:
+        """Local view. A cached binding count is not an upstream heartbeat."""
+        upstreams = {}
+        for name, item in self._states.items():
+            client = self._clients.get(name)
+            # Process exit may be visible before the EOF callback is scheduled.
+            # Reading status never starts a probe, changes state or wakes a retry.
+            lost = item.connected and client is not None and not client.connected
+            upstreams[name] = {
+                "connected": item.connected and not lost,
+                "health": "offline" if lost else item.health,
+                "reason": "transport_closed" if lost else item.reason,
+                "tools": 0 if lost else item.tools,
+                "error": None if lost else item.last_error,
+            }
+        if self._split_instance:
+            state = upstreams[self._servers[0].name]["health"]
+        elif not upstreams or all(row["health"] == "unknown" for row in upstreams.values()):
+            state = "unknown"
+        elif not any(row["connected"] for row in upstreams.values()):
             state = "degraded" if self._bindings else "offline"
-        elif critical_down:
+        elif any(self._by_server[name].critical and not row["connected"] for name, row in upstreams.items()):
             state = "degraded"
         else:
             state = "ok"
@@ -645,12 +742,5 @@ class BridgeManager:
             "tools": len(self._bindings),
             "cap_epoch": self._cap_epoch,
             "pending_retry": self._pending_retry,
-            "upstreams": {
-                name: {
-                    "connected": item.connected,
-                    "tools": item.tools,
-                    "error": item.last_error,
-                }
-                for name, item in self._states.items()
-            },
+            "upstreams": upstreams,
         }
